@@ -20,14 +20,14 @@ button{background:var(--ac);color:#fff;border:0;font-weight:600}button:disabled{
 <h1>Predictor Over / Under 2.5 &amp; GG</h1>
 <div class="card">
 <label>Token API (salvat doar în browserul tău)</label><input id="tok" type="password" placeholder="Token bzzoiro">
-<div class="row"><div><label>Zile înainte</label><input id="days" type="number" value="3" min="1" max="7"></div>
-<div><label>&nbsp;</label><button id="go">Actualizează</button></div></div>
+<div class="row"><div><label>De la</label><input id="d1" type="date"></div><div><label>Până la</label><input id="d2" type="date"></div></div>
+<div class="row" style="margin-top:10px"><button id="go">Încarcă meciurile</button><button id="sc" style="background:var(--mut)">Doar scoruri</button></div>
 <div id="st"></div></div>
 <div class="tabs" id="tabs"><button data-t="o">Peste 2.5</button><button data-t="u">Sub 2.5</button><button data-t="g">GG</button><button data-t="i">Info</button></div>
 <div id="fl"></div><div id="out"></div>
 <script>
 const B='https://sports.bzzoiro.com/api/v2',$=id=>document.getElementById(id),MAXG=14,LIM=7300,HD=730,HOLD=21;
-const iso=d=>d.toISOString().slice(0,10),pc=x=>(100*x).toFixed(1)+'%',dk=t=>new Date(t).toLocaleDateString('ro-RO',{day:'2-digit',month:'2-digit'});
+const iso=d=>d.toISOString().slice(0,10),ld=d=>iso(new Date(d-d.getTimezoneOffset()*6e4)),pc=x=>(100*x).toFixed(1)+'%',dk=t=>new Date(t).toLocaleDateString('ro-RO',{day:'2-digit',month:'2-digit'});
 /* ---------- stocare persistentă (IndexedDB) ---------- */
 let _db;const mem={};
 const idb=()=>_db||(_db=new Promise((res,rej)=>{const r=indexedDB.open('bz_over25',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}));
@@ -107,18 +107,22 @@ async function run(){if(running)return;if(!$('tok').value.trim()){st('Introdu to
  running=true;stop=false;rlMsg='';$('go').disabled=true;localStorage.setItem('bz_tok',$('tok').value.trim());
  try{cnt=await kget('cnt')||cnt;const today=iso(new Date());if(cnt.day!==today)cnt={day:today,n:0};
   let L=await kget('leagues');if(!L||Date.now()-L.t>7*864e5){st('Descarc ligile…');const ls=await all('/leagues/');L={t:Date.now(),m:Object.fromEntries(ls.map(l=>[l.id,(l.country?l.country+' – ':'')+l.name]))};await kset('leagues',L)}
-  st('Descarc meciurile viitoare…');
-  const up=await all(`/events/?status=notstarted&date_from=${iso(new Date())}&date_to=${iso(new Date(Date.now()+$('days').value*864e5))}`);
+  const d1=$('d1').value,d2=$('d2').value;if(!d1||!d2||d1>d2)throw new Error('Alege un interval valid de date.');
+  localStorage.setItem('bz_d1',d1);localStorage.setItem('bz_d2',d2);
+  const fromT=new Date(d1+'T00:00:00').getTime(),toT=new Date(d2+'T23:59:59').getTime();
+  st('Descarc meciurile din interval…');
+  const up=(await all(`/events/?date_from=${ld(new Date(fromT-864e5))}&date_to=${ld(new Date(toT+864e5))}`)).filter(e=>{const t=Date.parse(e.event_date);return t>=fromT&&t<=toT&&['notstarted','inprogress','finished'].includes(e.status)});
   const byL={};up.forEach(e=>(byL[e.league_id]=byL[e.league_id]||[]).push(e));const lgs=Object.keys(byL);
   let done=0;const M={};
   await pool(lgs,async lg=>{try{const rows=await hist(lg);if(rows.length<60)return;
     const G=rows.map(r=>({id:r[0],h:r[1],a:r[2],hg:r[3],ag:r[4],t:r[5]})),xi=Math.log(2)/385;
-    const X=G.map(g=>({...g})),F=fit(X,xi),C=calibrate(X,F);
+    const cut0=Math.min(Date.now(),...byL[lg].map(e=>Date.parse(e.event_date)));
+    const X=G.filter(g=>g.t<cut0).map(g=>({...g}));if(X.length<60)return;const F=fit(X,xi),C=calibrate(X,F);
     M[lg]={F,C,G};
    }finally{done++;st(`Istoric ligi: ${done}/${lgs.length} · cereri azi: ${cnt.n}`)}},3);
   const items=[];
   lgs.forEach(lg=>{const m=M[lg];if(!m)return;byL[lg].forEach(e=>{const p=predict(m.F,m.C,e.home_team_id,e.away_team_id);
-   if(p)items.push({id:e.id,lg,ln:L.m[lg]||('Liga '+lg),home:e.home_team,away:e.away_team,t:Date.parse(e.event_date),...p,mkO:null,mkG:null})})});
+   if(p)items.push({id:e.id,lg,ln:L.m[lg]||('Liga '+lg),home:e.home_team,away:e.away_team,t:Date.parse(e.event_date),...p,sc:scoreOf(e),mkO:null,mkG:null})})});
   /* backtest: ultimele HOLD zile, ratinguri antrenate doar pe date anterioare */
   const cut=Date.now()-HOLD*864e5,hold=[];
   lgs.forEach(lg=>{const m=M[lg];if(!m)return;const tr=m.G.filter(g=>g.t<cut),te=m.G.filter(g=>g.t>=cut);if(tr.length<60||!te.length)return;
@@ -126,17 +130,33 @@ async function run(){if(running)return;if(!$('tok').value.trim()){st('Introdu to
    te.forEach(g=>{const p=predict(F,C,g.h,g.a);if(p)hold.push({id:g.id,t:g.t,mo:p.mo,mg:p.mg,yo:g.hg+g.ag>=3?1:0,yg:g.hg>0&&g.ag>0?1:0})})});
   hold.sort((a,b)=>b.t-a.t);const H2=hold.slice(0,300);
   let n=0;st('Descarc cotele meciurilor viitoare…');
-  await pool(items,async it=>{it.mkO=await odds(it.id,'over_under_25');it.mkG=await odds(it.id,'btts');n++;if(n%10==0)st(`Cote: ${n}/${items.length} · cereri azi: ${cnt.n}`)},5);
+  await pool(items,async it=>{const pm=it.sc.s==='finished';it.mkO=await odds(it.id,'over_under_25',pm);it.mkG=await odds(it.id,'btts',pm);n++;if(n%10==0)st(`Cote: ${n}/${items.length} · cereri azi: ${cnt.n}`)},5);
   const SO=[],SG=[];n=0;
   await pool(H2,async h=>{const o=await odds(h.id,'over_under_25',true),g=await odds(h.id,'btts',true);if(o!=null)SO.push({p:h.mo,m:o,y:h.yo});if(g!=null)SG.push({p:h.mg,m:g,y:h.yg});n++;if(n%20==0)st(`Backtest: ${n}/${H2.length} · cereri azi: ${cnt.n}`)},5);
   const wO=bestW(SO),wG=bestW(SG);
   items.forEach(r=>{r.pO=poolP(r.mo,r.mkO,wO.w);r.pG=poolP(r.mg,r.mkG,wG.w)});
-  RES={list:items,wO,wG,ts:Date.now(),skipped:lgs.length-Object.keys(M).length,total:up.length,rl:rlMsg};
-  await kset('res',RES);
+  await loadPred();items.forEach(r=>{PRED[r.id]=r});Object.keys(PRED).forEach(k=>{if(PRED[k].t<Date.now()-60*864e5)delete PRED[k]});
+  RES={wO,wG,ts:Date.now(),skipped:lgs.length-Object.keys(M).length,total:up.length,rl:rlMsg};RES.list=Object.values(PRED);
+  await kset('pred',PRED);{const{list,...meta}=RES;await kset('res',meta)}
+  await updScores(true);
  }catch(e){if(e instanceof RL)rlMsg=e.message;else st('Eroare: '+e.message)}
  await kset('cnt',cnt);if(rlMsg&&RES)RES.rl=rlMsg;
  st((rlMsg?'⚠ '+rlMsg+'. Datele descărcate până acum sunt salvate; reia mai târziu.\n':'')+`Cereri azi: ${cnt.n}/${LIM}`);
  running=false;$('go').disabled=false;render()}
+/* ---------- scoruri ---------- */
+const scoreOf=e=>({s:e.status,h:e.home_score,a:e.away_score,m:e.current_minute});
+let PRED={};async function loadPred(){const p=await kget('pred');if(p)PRED=p;return PRED}
+async function updScores(inRun){if(!$('tok').value.trim())return;const now=Date.now();await loadPred();
+ const need=Object.values(PRED).filter(r=>r.t<now&&(r.sc||{}).s!=='finished'&&now-r.t<5*864e5);
+ if(!need.length){if(!inRun)render();return}
+ const by={};need.forEach(r=>(by[r.lg]=by[r.lg]||[]).push(r));
+ if(!inRun){stop=false;rlMsg='';cnt=await kget('cnt')||cnt;if(cnt.day!==iso(new Date()))cnt={day:iso(new Date()),n:0}}
+ st('Actualizez scorurile…');
+ await pool(Object.keys(by),async lg=>{const ts=by[lg].map(r=>r.t);
+  const ev=await all(`/events/?league=${lg}&date_from=${ld(new Date(Math.min(...ts)-864e5))}&date_to=${ld(new Date(Math.max(...ts)+864e5))}`);
+  const m=new Map(ev.map(e=>[e.id,e]));by[lg].forEach(r=>{const e=m.get(r.id);if(e)r.sc=scoreOf(e)})},3);
+ await kset('pred',PRED);if(RES)RES.list=Object.values(PRED);
+ if(!inRun){await kset('cnt',cnt);st((rlMsg?'⚠ '+rlMsg+'\n':'')+`Scoruri actualizate. Cereri azi: ${cnt.n}/${LIM}`);render()}}
 /* ---------- interfață ---------- */
 let tab='o';const FS={o:{min:50,lg:'',day:'',mk:false},u:{min:50,lg:'',day:'',mk:false},g:{min:50,lg:'',day:'',mk:false}};
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;render()});
@@ -152,15 +172,19 @@ function render(){document.querySelectorAll('#tabs button').forEach(b=>b.classLi
  const rows=R.map(r=>({r,v:V(r)})).filter(x=>x.v.p*100>=f.min&&(!f.lg||x.r.ln===f.lg)&&(!f.day||dk(x.r.t)===f.day)&&(!f.mk||x.v.k!=null)).sort((a,b)=>b.v.p-a.v.p);
  const w=tab=='g'?RES&&RES.wG:RES&&RES.wO;
  $('out').innerHTML=(R.length?`<div class="mut">${rows.length} meciuri · pondere model/piață (automat): ${w?w.w.toFixed(2):'-'}${w&&w.def?' (implicită, puține date)':''}</div>`:'<div class="card">Nicio dată încă. Introdu tokenul și apasă „Actualizează”.</div>')+
- rows.slice(0,250).map(({r,v})=>{const d=v.k!=null?v.m-v.k:null;return `<div class="card"><div class="m"><b>${r.home} – ${r.away}</b><span class="mut">${new Date(r.t).toLocaleString('ro-RO',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</span></div>
- <div class="mut">${r.ln}</div><div class="m"><span class="big">${pc(v.p)}</span><span class="mut">${v.k!=null?'model + piață':'doar model'}</span></div><div class="bar"><i style="width:${v.p*100}%"></i></div>
+ rows.slice(0,250).map(({r,v})=>{const d=v.k!=null?v.m-v.k:null;const sc=r.sc||{};let sh='';if(sc.h!=null){const tot=sc.h+sc.a,hit=tab=='o'?tot>=3:tab=='u'?tot<=2:(sc.h>0&&sc.a>0);sh=`<b>${sc.s==='finished'?'FT':'LIVE'+(sc.m?' '+sc.m+"'":'')} ${sc.h}–${sc.a}</b>`+(sc.s==='finished'?` <b class="${hit?'pos':'neg'}">${hit?'✓':'✗'}</b>`:'')}
+ return `<div class="card"><div class="m"><b>${r.home} – ${r.away}</b><span class="mut">${new Date(r.t).toLocaleString('ro-RO',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</span></div>
+ <div class="m"><span class="mut">${r.ln}</span><span>${sh}</span></div><div class="m"><span class="big">${pc(v.p)}</span><span class="mut">${v.k!=null?'model + piață':'doar model'}</span></div><div class="bar"><i style="width:${v.p*100}%"></i></div>
  <div class="mut">Model ${pc(v.m)} · Piață ${v.k!=null?pc(v.k):'–'}${d!=null?` · dif. <b class="${d>0?'pos':'neg'}">${d>0?'+':''}${(d*100).toFixed(1)} pp</b>`:''} · λ ${r.lh.toFixed(2)}–${r.la.toFixed(2)}</div></div>`}).join('')}
 function info(){$('fl').innerHTML='';const R=RES;const w=(n,x)=>x?`<div class="card"><b>${n}</b><br>Pondere model: <b>${x.w}</b> (restul = piață) · ${x.n} meciuri în backtest${x.def?' – prea puține, folosesc 0.30':''}
  ${x.lm!=null?`<div class="mut">Log loss: doar model ${x.lm.toFixed(4)} · doar piață ${x.lk.toFixed(4)} · agregat ${x.lp.toFixed(4)} (mai mic = mai bine)</div>`:''}</div>`:'';
- $('out').innerHTML=R?w('Over/Under 2.5',R.wO)+w('GG (BTTS)',R.wG)+`<div class="card mut">Actualizat: ${new Date(R.ts).toLocaleString('ro-RO')}<br>Meciuri cu predicție: ${R.list.length} din ${R.total} programate (restul: ligi/cupe fără istoric suficient)<br>Cereri API azi: ${cnt.n}/${LIM}${R.rl?'<br>⚠ '+R.rl:''}<br>Ponderea se calculează pe ultimele ${HOLD} zile, cu ratinguri antrenate doar pe date anterioare. Dacă cotele din backtest sunt de închidere, ponderea modelului tinde să fie mică.</div>`:'<div class="card">Fără date.</div>'}
+ $('out').innerHTML=R?w('Over/Under 2.5',R.wO)+w('GG (BTTS)',R.wG)+`<div class="card mut">Actualizat: ${new Date(R.ts).toLocaleString('ro-RO')}<br>Meciuri salvate: ${R.list.length} · ultima încărcare: ${R.total} meciuri în interval (cele fără istoric suficient, ca cupele, sunt sărite). Pentru meciuri deja jucate, ratingurile folosesc doar date dinaintea lor.<br>Cereri API azi: ${cnt.n}/${LIM}${R.rl?'<br>⚠ '+R.rl:''}<br>Ponderea se calculează pe ultimele ${HOLD} zile, cu ratinguri antrenate doar pe date anterioare. Dacă cotele din backtest sunt de închidere, ponderea modelului tinde să fie mică.</div>`:'<div class="card">Fără date.</div>'}
 /* ---------- pornire ---------- */
-(async()=>{$('tok').value=localStorage.getItem('bz_tok')||'';cnt=await kget('cnt')||cnt;RES=await kget('res')||null;render();
+(async()=>{$('tok').value=localStorage.getItem('bz_tok')||'';const t0=ld(new Date());let a=localStorage.getItem('bz_d1')||t0,b=localStorage.getItem('bz_d2')||t0;if(b<t0)a=b=t0;$('d1').value=a;$('d2').value=b;
+ cnt=await kget('cnt')||cnt;RES=await kget('res')||null;await loadPred();
+ if(!Object.keys(PRED).length&&RES&&RES.list)RES.list.forEach(r=>PRED[r.id]=r);
+ if(RES)RES.list=Object.values(PRED);render();
  if(RES)st('Afișez datele salvate din '+new Date(RES.ts).toLocaleString('ro-RO'));
- if($('tok').value&&(!RES||Date.now()-RES.ts>45*6e4))run()})();
-$('go').onclick=run;
+ if($('tok').value&&(!RES||Date.now()-RES.ts>45*6e4))run();else if($('tok').value)updScores(false)})();
+$('go').onclick=run;$('sc').onclick=()=>updScores(false);
 </script></body></html>
